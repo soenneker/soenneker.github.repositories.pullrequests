@@ -103,14 +103,12 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
 
         List<MinimalRepository> minimalRepositories =
             await _gitHubRepositoriesUtil.GetAllForOwner(owner, startAt, endAt, cancellationToken).NoSync();
-        List<Repository> repositories = ConvertToRepositories(minimalRepositories);
-
         var allPullRequests = new List<PullRequest>();
-        Dictionary<Repository, List<PullRequest>> pullRequestsByRepo =
-            await GetPullRequestsForRepositories(repositories, username, startAt, endAt, cancellationToken).NoSync();
-
-        foreach ((Repository _, List<PullRequest> prs) in pullRequestsByRepo)
+        foreach (MinimalRepository repo in minimalRepositories)
+        {
+            List<PullRequest> prs = await GetAll(repo.Owner.Login, repo.Name, username, startAt, endAt, false, cancellationToken).NoSync();
             allPullRequests.AddRange(prs);
+        }
 
         if (log)
             _logger.LogInformation("Found {count} PRs for owner {owner}", allPullRequests.Count, owner);
@@ -131,9 +129,10 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
         var page = 1;
         const int perPage = 100;
 
+        var endpoint = client.Repos[owner][name].Pulls;
         while (true)
         {
-            List<PullRequestSimple>? pullRequests = await client.Repos[owner][name].Pulls.GetAsync(
+            List<PullRequestSimple>? pullRequests = await endpoint.GetAsync(
                 requestConfiguration =>
                 {
                     requestConfiguration.QueryParameters.Page = page;
@@ -159,7 +158,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
                     continue;
 
                 // Get full pull request details
-                PullRequest? fullPr = await client.Repos[owner][name].Pulls[pullRequestNumber]
+                PullRequest? fullPr = await endpoint[pullRequestNumber]
                                                   .GetAsync(cancellationToken: cancellationToken).NoSync();
 
                 if (fullPr != null)
@@ -187,9 +186,10 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
         var page = 1;
         const int perPage = 100;
 
+        var endpoint = client.Repos[owner][name].Pulls;
         while (true)
         {
-            List<PullRequestSimple>? pullRequests = await client.Repos[owner][name].Pulls.GetAsync(
+            List<PullRequestSimple>? pullRequests = await endpoint.GetAsync(
                 requestConfiguration =>
                 {
                     requestConfiguration.QueryParameters.Page = page;
@@ -228,21 +228,6 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
             List<PullRequestSimple> prs =
                 await GetOpenPullRequestsSimple(repo.Owner.Login, repo.Name, startAt, endAt, cancellationToken)
                     .NoSync();
-            dict[repo] = prs;
-        }
-
-        return dict;
-    }
-
-    private async ValueTask<Dictionary<Repository, List<PullRequest>>> GetPullRequestsForRepositories(
-        IEnumerable<Repository> repositories, string? username, DateTimeOffset? startAt, DateTimeOffset? endAt,
-        CancellationToken cancellationToken)
-    {
-        var dict = new Dictionary<Repository, List<PullRequest>>();
-
-        foreach (Repository repo in repositories)
-        {
-            List<PullRequest> prs = await GetAll(repo, username, startAt, endAt, false, cancellationToken).NoSync();
             dict[repo] = prs;
         }
 
@@ -430,10 +415,10 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
             cancellationToken.ThrowIfCancellationRequested();
 
             int batchSize = Math.Min(maxDegreeOfParallelism, repositories.Count - startIndex);
-            var tasks = new List<Task<Repository?>>(batchSize);
+            var tasks = new Task<Repository?>[batchSize];
 
             for (var offset = 0; offset < batchSize; offset++)
-                tasks.Add(ProcessRepository(repositories[startIndex + offset]));
+                tasks[offset] = ProcessRepository(repositories[startIndex + offset]);
 
             Repository?[] batchResults = await Task.WhenAll(tasks).NoSync();
 
