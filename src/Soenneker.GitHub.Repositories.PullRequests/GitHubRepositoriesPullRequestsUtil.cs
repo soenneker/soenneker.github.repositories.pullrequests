@@ -1,5 +1,6 @@
-using System.Text.Json.Nodes;
+using System.Net.Http.Headers;
 using Microsoft.Extensions.Logging;
+using Microsoft.Kiota.Abstractions;
 using Soenneker.Extensions.List;
 using Soenneker.Extensions.String;
 using Soenneker.Extensions.Task;
@@ -7,6 +8,8 @@ using Soenneker.Extensions.ValueTask;
 using Soenneker.GitHub.Client.Http.Abstract;
 using Soenneker.GitHub.ClientUtil.Abstract;
 using Soenneker.GitHub.OpenApiClient;
+using Soenneker.GitHub.OpenApiClient.Repos.Item.Item.Compare;
+using Soenneker.GitHub.OpenApiClient.Repos.Item.Item.Pulls;
 using Soenneker.GitHub.OpenApiClient.Models;
 using Soenneker.GitHub.Repositories.Abstract;
 using Soenneker.GitHub.Repositories.PullRequests.Abstract;
@@ -19,7 +22,6 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Json;
-using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -99,21 +101,25 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
         CancellationToken cancellationToken = default)
     {
         if (log)
-            _logger.LogInformation("Getting all PRs for owner {owner}...", owner);
+            GitHubRepositoriesPullRequestsLog.List(_logger, owner, null);
 
         List<MinimalRepository> minimalRepositories =
             await _gitHubRepositoriesUtil.GetAllForOwner(owner, startAt, endAt, cancellationToken).NoSync();
-        var allPullRequests = new List<PullRequest>();
+        List<PullRequest>? allPullRequests = null;
         foreach (MinimalRepository repo in minimalRepositories)
         {
             List<PullRequest> prs = await GetAll(repo.Owner.Login, repo.Name, username, startAt, endAt, false, cancellationToken).NoSync();
-            allPullRequests.AddRange(prs);
+            if (prs.Count == 0)
+                continue;
+
+            if (allPullRequests is null) allPullRequests = prs;
+            else allPullRequests.AddRange(prs);
         }
 
         if (log)
-            _logger.LogInformation("Found {count} PRs for owner {owner}", allPullRequests.Count, owner);
+            GitHubRepositoriesPullRequestsLog.Listed(_logger, allPullRequests?.Count ?? 0, owner, null);
 
-        return allPullRequests;
+        return allPullRequests ?? [];
     }
 
     public async ValueTask<List<PullRequest>> GetAll(string owner, string name, string? username = null,
@@ -121,7 +127,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
         CancellationToken cancellationToken = default)
     {
         if (log)
-            _logger.LogInformation("Getting all PRs for {owner}/{name}...", owner, name);
+            GitHubRepositoriesPullRequestsLog.ListOwner(_logger, owner, name, null);
 
         GitHubOpenApiClient client = await _gitHubOpenApiClientUtil.Get(cancellationToken).NoSync();
 
@@ -130,15 +136,16 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
         const int perPage = 100;
 
         var endpoint = client.Repos[owner][name].Pulls;
+        Action<RequestConfiguration<PullsRequestBuilder.PullsRequestBuilderGetQueryParameters>> configurePage = config =>
+        {
+            config.QueryParameters.Page = page;
+            config.QueryParameters.PerPage = perPage;
+            config.QueryParameters.State = PullsListStateParameter.Open;
+        };
+
         while (true)
         {
-            List<PullRequestSimple>? pullRequests = await endpoint.GetAsync(
-                requestConfiguration =>
-                {
-                    requestConfiguration.QueryParameters.Page = page;
-                    requestConfiguration.QueryParameters.PerPage = perPage;
-                    requestConfiguration.QueryParameters.State = PullsListStateParameter.Open;
-                }, cancellationToken).NoSync();
+            List<PullRequestSimple>? pullRequests = await endpoint.GetAsync(configurePage, cancellationToken).NoSync();
 
             if (pullRequests == null || pullRequests.Count == 0)
                 break;
@@ -165,11 +172,14 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
                     allPullRequests.Add(fullPr);
             }
 
+            if (pullRequests.Count < perPage)
+                break;
+
             page++;
         }
 
         if (log)
-            _logger.LogInformation("Found {count} PRs for {owner}/{name}", allPullRequests.Count, owner, name);
+            GitHubRepositoriesPullRequestsLog.ListedOwner(_logger, allPullRequests.Count, owner, name, null);
 
         return allPullRequests;
     }
@@ -182,46 +192,58 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
     {
         GitHubOpenApiClient client = await _gitHubOpenApiClientUtil.Get(cancellationToken).NoSync();
 
-        var list = new List<PullRequestSimple>();
+        List<PullRequestSimple>? list = null;
         var page = 1;
         const int perPage = 100;
 
         var endpoint = client.Repos[owner][name].Pulls;
+        Action<RequestConfiguration<PullsRequestBuilder.PullsRequestBuilderGetQueryParameters>> configurePage = config =>
+        {
+            config.QueryParameters.Page = page;
+            config.QueryParameters.PerPage = perPage;
+            config.QueryParameters.State = PullsListStateParameter.Open;
+        };
+
         while (true)
         {
-            List<PullRequestSimple>? pullRequests = await endpoint.GetAsync(
-                requestConfiguration =>
-                {
-                    requestConfiguration.QueryParameters.Page = page;
-                    requestConfiguration.QueryParameters.PerPage = perPage;
-                    requestConfiguration.QueryParameters.State = PullsListStateParameter.Open;
-                }, cancellationToken).NoSync();
+            List<PullRequestSimple>? pullRequests = await endpoint.GetAsync(configurePage, cancellationToken).NoSync();
 
             if (pullRequests == null || pullRequests.Count == 0)
                 break;
 
-            foreach (PullRequestSimple pr in pullRequests)
+            if (startAt is null && endAt is null)
             {
-                if (startAt != null && pr.CreatedAt < startAt)
-                    continue;
-
-                if (endAt != null && pr.CreatedAt > endAt)
-                    continue;
-
-                list.Add(pr);
+                if (list is null) list = pullRequests;
+                else list.AddRange(pullRequests);
             }
+            else
+            {
+                foreach (PullRequestSimple pr in pullRequests)
+                {
+                    if (startAt != null && pr.CreatedAt < startAt)
+                        continue;
+
+                    if (endAt != null && pr.CreatedAt > endAt)
+                        continue;
+
+                    (list ??= []).Add(pr);
+                }
+            }
+
+            if (pullRequests.Count < perPage)
+                break;
 
             page++;
         }
 
-        return list;
+        return list ?? [];
     }
 
     private async ValueTask<Dictionary<Repository, List<PullRequestSimple>>> GetOpenPullRequestsSimpleForRepositories(
         IEnumerable<Repository> repositories, DateTimeOffset? startAt, DateTimeOffset? endAt,
         CancellationToken cancellationToken)
     {
-        var dict = new Dictionary<Repository, List<PullRequestSimple>>();
+        var dict = new Dictionary<Repository, List<PullRequestSimple>>(repositories is ICollection<Repository> collection ? collection.Count : 0);
 
         foreach (Repository repo in repositories)
         {
@@ -246,7 +268,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
             if (prs.Count > 0)
             {
                 if (log)
-                    _logger.LogInformation("-- {repo} has {count} PRs open --", repo.Name, prs.Count);
+                    GitHubRepositoriesPullRequestsLog.RepositoryCount(_logger, repo.Name, prs.Count, null);
 
                 result.Add(repo);
             }
@@ -278,9 +300,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
                     if (failed)
                     {
                         if (log)
-                            _logger.LogInformation(
-                                "Repository {RepoFullName} has a PR #{PrNumber} ({PrTitle}) with a failed build",
-                                repo.FullName, pr.Number, pr.Title);
+                            GitHubRepositoriesPullRequestsLog.OpenPullRequest(_logger, repo.FullName, pr.Number, pr.Title, null);
                         result.Add(repo);
                         break;
                     }
@@ -300,8 +320,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
             }
 
         if (log)
-            _logger.LogInformation("Found {Count} repositories with failed builds out of {TotalRepos} repositories",
-                result.Count, repositories.Count);
+            GitHubRepositoriesPullRequestsLog.OpenRepositories(_logger, result.Count, repositories.Count, null);
 
         return result;
     }
@@ -320,9 +339,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
         ArgumentOutOfRangeException.ThrowIfLessThan(maxDegreeOfParallelism, 1);
 
         if (log)
-            _logger.LogInformation(
-                "Getting all repositories with failed builds on open PRs for owner {Owner} with up to {MaxDegreeOfParallelism} repositories in parallel (Start: {StartAt}, End: {EndAt})...",
-                owner, maxDegreeOfParallelism, startAt, endAt);
+            GitHubRepositoriesPullRequestsLog.ListFailed(_logger, owner, maxDegreeOfParallelism, startAt, endAt, null);
 
         try
         {
@@ -332,7 +349,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
             List<Repository> repositories = ConvertToRepositories(minimalRepositories);
 
             if (log)
-                _logger.LogInformation("Fetched {Count} repositories for {Owner}", repositories.Count, owner);
+                GitHubRepositoriesPullRequestsLog.FetchRepositories(_logger, repositories.Count, owner, null);
 
             List<Repository> result = maxDegreeOfParallelism == 1
                 ? await FilterRepositoriesWithFailedBuilds(repositories, startAt, endAt, log, cancellationToken).NoSync()
@@ -340,8 +357,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
                     endAt, log, cancellationToken).NoSync();
 
             if (log)
-                _logger.LogInformation("Found {Count} repositories with failed builds on open PRs for owner {Owner}",
-                    result.Count, owner);
+                GitHubRepositoriesPullRequestsLog.FailedRepositories(_logger, result.Count, owner, null);
 
             return result;
         }
@@ -383,9 +399,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
                         continue;
 
                     if (log)
-                        _logger.LogInformation(
-                            "Repository {RepoFullName} has a PR #{PrNumber} ({PrTitle}) with a failed build",
-                            repo.FullName, pullRequest.Number, pullRequest.Title);
+                        GitHubRepositoriesPullRequestsLog.OpenPullRequest(_logger, repo.FullName, pullRequest.Number, pullRequest.Title, null);
 
                     return repo;
                 }
@@ -428,8 +442,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
         }
 
         if (log)
-            _logger.LogInformation("Found {Count} repositories with failed builds out of {TotalRepos} repositories",
-                result.Count, repositories.Count);
+            GitHubRepositoriesPullRequestsLog.OpenRepositories(_logger, result.Count, repositories.Count, null);
 
         return result;
     }
@@ -439,7 +452,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
         CancellationToken cancellationToken = default)
     {
         if (log)
-            _logger.LogInformation("Getting all repositories with open PRs for owner {owner}...", owner);
+            GitHubRepositoriesPullRequestsLog.ListOpen(_logger, owner, null);
 
         List<MinimalRepository> minimalRepositories =
             await _gitHubRepositoriesUtil.GetAllForOwner(owner, startAt, endAt, cancellationToken).NoSync();
@@ -449,7 +462,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
             await FilterRepositoriesWithOpenPullRequests(repositories, startAt, endAt, log, cancellationToken).NoSync();
 
         if (log)
-            _logger.LogInformation("Found {count} repositories with open PRs for owner {owner}", result.Count, owner);
+            GitHubRepositoriesPullRequestsLog.OpenCount(_logger, result.Count, owner, null);
 
         return result;
     }
@@ -462,7 +475,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
         List<PullRequestReview>? reviews = await client.Repos[owner][repo].Pulls[pullRequestNumber].Reviews
                                                        .GetAsync(cancellationToken: cancellationToken).NoSync();
 
-        return reviews?.Any(r => r.State == "APPROVED") == true;
+        return reviews?.Exists(static r => r.State == "APPROVED") == true;
     }
 
     public async ValueTask<List<PullRequest>> GetAllNonApproved(string owner, string name, string? username = null,
@@ -470,7 +483,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
         CancellationToken cancellationToken = default)
     {
         if (log)
-            _logger.LogInformation("Getting all non-approved PRs for {owner}/{name}...", owner, name);
+            GitHubRepositoriesPullRequestsLog.ListUnapproved(_logger, owner, name, null);
 
         List<PullRequestSimple> simplePrs =
             await GetOpenPullRequestsSimple(owner, name, startAt, endAt, cancellationToken).NoSync();
@@ -478,28 +491,29 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
         GitHubOpenApiClient client = await _gitHubOpenApiClientUtil.Get(cancellationToken).NoSync();
 
         var result = new List<PullRequest>(simplePrs.Count);
+        PullsRequestBuilder? pulls = null;
 
         foreach (PullRequestSimple simplePr in simplePrs)
         {
             if (username != null && simplePr.User?.Login != username)
                 continue;
 
-            List<PullRequestReview>? reviews = await client.Repos[owner][name].Pulls[(simplePr.Number ?? 0)]
-                                                           .Reviews.GetAsync(cancellationToken: cancellationToken)
+            pulls ??= client.Repos[owner][name].Pulls;
+            var pull = pulls[simplePr.Number ?? 0];
+            List<PullRequestReview>? reviews = await pull.Reviews.GetAsync(cancellationToken: cancellationToken)
                                                            .NoSync();
 
-            if (reviews?.Any(r => r.State == "APPROVED") == true)
+            if (reviews?.Exists(static r => r.State == "APPROVED") == true)
                 continue;
 
-            PullRequest? fullPr = await client.Repos[owner][name].Pulls[(simplePr.Number ?? 0)]
-                                              .GetAsync(cancellationToken: cancellationToken).NoSync();
+            PullRequest? fullPr = await pull.GetAsync(cancellationToken: cancellationToken).NoSync();
 
             if (fullPr != null)
                 result.Add(fullPr);
         }
 
         if (log)
-            _logger.LogInformation("Found {count} non-approved PRs for {owner}/{name}", result.Count, owner, name);
+            GitHubRepositoriesPullRequestsLog.UnapprovedCount(_logger, result.Count, owner, name, null);
 
         return result;
     }
@@ -509,23 +523,27 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
         CancellationToken cancellationToken = default)
     {
         if (log)
-            _logger.LogInformation("Getting all non-approved PRs for owner {owner}...", owner);
+            GitHubRepositoriesPullRequestsLog.ListUnapprovedForOwner(_logger, owner, null);
 
         List<MinimalRepository> repos =
             await _gitHubRepositoriesUtil.GetAllForOwner(owner, startAt, endAt, cancellationToken).NoSync();
-        var result = new List<PullRequest>();
+        List<PullRequest>? result = null;
 
         foreach (MinimalRepository repo in repos)
         {
             List<PullRequest> prs = await GetAllNonApproved(repo.Owner.Login, repo.Name, username, startAt, endAt,
                 false, cancellationToken).NoSync();
-            result.AddRange(prs);
+            if (prs.Count == 0)
+                continue;
+
+            if (result is null) result = prs;
+            else result.AddRange(prs);
         }
 
         if (log)
-            _logger.LogInformation("Found {count} non-approved PRs for owner {owner}", result.Count, owner);
+            GitHubRepositoriesPullRequestsLog.UnapprovedOwnerCount(_logger, result?.Count ?? 0, owner, null);
 
-        return result;
+        return result ?? [];
     }
 
     public ValueTask Approve(Repository repository, PullRequest pullRequest, string message,
@@ -537,7 +555,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
     public async ValueTask Approve(string owner, string name, PullRequest pullRequest, string message,
         CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Approving PR #{number} ({message})...", pullRequest.Number, message);
+        GitHubRepositoriesPullRequestsLog.Approve(_logger, pullRequest.Number, message, null);
 
         GitHubOpenApiClient client = await _gitHubOpenApiClientUtil.Get(cancellationToken).NoSync();
 
@@ -550,14 +568,14 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
         await client.Repos[owner][name].Pulls[(pullRequest.Number ?? 0)].Reviews
                     .PostAsync(review, cancellationToken: cancellationToken).NoSync();
 
-        _logger.LogInformation("Approved PR #{number} ({message})", pullRequest.Number, message);
+        GitHubRepositoriesPullRequestsLog.Approved(_logger, pullRequest.Number, message, null);
     }
 
     public async ValueTask ApproveAll(string owner, string name, string message, DateTimeOffset? startAt = null,
         DateTimeOffset? endAt = null, string? username = null, int delayMs = 0,
         CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Approving all PRs for {owner}/{name}...", owner, name);
+        GitHubRepositoriesPullRequestsLog.ApproveAll(_logger, owner, name, null);
 
         List<PullRequest> pullRequests =
             await GetAllNonApproved(owner, name, username, startAt, endAt, false, cancellationToken).NoSync();
@@ -570,7 +588,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
                 await DelayUtil.Delay(delayMs, _logger, cancellationToken).NoSync();
         }
 
-        _logger.LogInformation("Approved all PRs for {owner}/{name}", owner, name);
+        GitHubRepositoriesPullRequestsLog.ApprovedAll(_logger, owner, name, null);
     }
 
     public ValueTask ApproveAll(Repository repository, string message, string? username = null,
@@ -586,12 +604,13 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
         CancellationToken cancellationToken = default)
     {
         if (log)
-            _logger.LogInformation("Rebasing open PR branches that are behind for {owner}/{name}...", owner, name);
+            GitHubRepositoriesPullRequestsLog.RebaseAll(_logger, owner, name, null);
 
         List<PullRequestSimple> pullRequests =
             await GetOpenPullRequestsSimple(owner, name, startAt, endAt, cancellationToken).NoSync();
         GitHubOpenApiClient client = await _gitHubOpenApiClientUtil.Get(cancellationToken).NoSync();
         var rebased = 0;
+        CompareRequestBuilder? comparisons = null;
 
         foreach (PullRequestSimple pullRequest in pullRequests)
         {
@@ -613,7 +632,8 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
                 continue;
             }
 
-            CommitComparison? comparison = await client.Repos[owner][name].Compare[$"{baseSha}...{headSha}"]
+            comparisons ??= client.Repos[owner][name].Compare;
+            CommitComparison? comparison = await comparisons[$"{baseSha}...{headSha}"]
                                                         .GetAsync(config => config.Headers.Add("Accept", "application/vnd.github+json"),
                                                             cancellationToken).NoSync();
 
@@ -621,24 +641,15 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
                 continue;
 
             if (log)
-                _logger.LogInformation("Rebasing PR #{number}, which is {behindBy} commits behind its base branch...", number,
-                    comparison.BehindBy);
+                GitHubRepositoriesPullRequestsLog.Rebase(_logger, number, comparison.BehindBy, null);
 
-            var payload = new JsonObject
-            {
-                ["query"] =
-                    "mutation($pullRequestId:ID!,$expectedHeadOid:GitObjectID!){updatePullRequestBranch(input:{pullRequestId:$pullRequestId,expectedHeadOid:$expectedHeadOid,updateMethod:REBASE}){pullRequest{id}}}",
-                ["variables"] = new JsonObject
-                {
-                    ["pullRequestId"] = nodeId,
-                    ["expectedHeadOid"] = headSha
-                }
-            };
-
+            const string query = "mutation($pullRequestId:ID!,$expectedHeadOid:GitObjectID!){updatePullRequestBranch(input:{pullRequestId:$pullRequestId,expectedHeadOid:$expectedHeadOid,updateMethod:REBASE}){pullRequest{id}}}";
+            var payload = new RebaseRequest(query, new RebaseVariables(nodeId, headSha));
             using var request = new HttpRequestMessage(HttpMethod.Post, "graphql")
             {
-                Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json")
+                Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(payload, RebaseJsonContext.Default.RebaseRequest))
             };
+            request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
 
             HttpClient httpClient = await _gitHubHttpClient.Get(cancellationToken).NoSync();
             using HttpResponseMessage response = await httpClient.SendAsync(request, cancellationToken).NoSync();
@@ -657,7 +668,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
         }
 
         if (log)
-            _logger.LogInformation("Rebased {count} open PR branches that were behind for {owner}/{name}", rebased, owner, name);
+            GitHubRepositoriesPullRequestsLog.Rebased(_logger, rebased, owner, name, null);
 
         return rebased;
     }
@@ -665,7 +676,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
     public async ValueTask Merge(string owner, string name, PullRequest pullRequest, string message,
         CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Merging PR #{number} ({message})...", pullRequest.Number, message);
+        GitHubRepositoriesPullRequestsLog.Merge(_logger, pullRequest.Number, message, null);
 
         GitHubOpenApiClient client = await _gitHubOpenApiClientUtil.Get(cancellationToken).NoSync();
 
@@ -678,14 +689,14 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
         await client.Repos[owner][name].Pulls[(pullRequest.Number ?? 0)].Merge
                     .PutAsync(mergeRequest, cancellationToken: cancellationToken).NoSync();
 
-        _logger.LogInformation("Merged PR #{number} ({message})", pullRequest.Number, message);
+        GitHubRepositoriesPullRequestsLog.Merged(_logger, pullRequest.Number, message, null);
     }
 
     public async ValueTask MergeAll(string owner, string name, string message, DateTimeOffset? startAt = null,
         DateTimeOffset? endAt = null, string? username = null, int delayMs = 0,
         CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Merging all PRs for {owner}/{name}...", owner, name);
+        GitHubRepositoriesPullRequestsLog.MergeAll(_logger, owner, name, null);
 
         List<PullRequest> pullRequests = await GetAll(owner, name, username, startAt, endAt, false, cancellationToken)
             .NoSync();
@@ -698,14 +709,14 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
                 await DelayUtil.Delay(delayMs, _logger, cancellationToken).NoSync();
         }
 
-        _logger.LogInformation("Merged all PRs for {owner}/{name}", owner, name);
+        GitHubRepositoriesPullRequestsLog.MergedAll(_logger, owner, name, null);
     }
 
     public async ValueTask MergeAllWithPassingChecks(string owner, string name, string message,
         DateTimeOffset? startAt = null, DateTimeOffset? endAt = null, string? username = null, int delayMs = 0,
         CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Merging all PRs with passing checks for {owner}/{name}...", owner, name);
+        GitHubRepositoriesPullRequestsLog.MergeWithChecks(_logger, owner, name, null);
 
         List<PullRequest> pullRequests = await GetAll(owner, name, username, startAt, endAt, false, cancellationToken)
             .NoSync();
@@ -726,7 +737,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
                 _logger.LogWarning("Skipping PR #{number} due to failed checks", pr.Number);
             }
 
-        _logger.LogInformation("Merged all PRs with passing checks for {owner}/{name}", owner, name);
+        GitHubRepositoriesPullRequestsLog.MergedWithChecks(_logger, owner, name, null);
     }
 
     public ValueTask MergeForOwnerIncrementally(string owner, string message, string? author = null,
@@ -746,9 +757,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
         ArgumentOutOfRangeException.ThrowIfLessThan(maxDegreeOfParallelism, 1);
 
         if (log)
-            _logger.LogInformation(
-                "Starting incremental merge for owner ({owner}) and PR author ({author}) with up to {maxDegreeOfParallelism} repository passes in parallel...",
-                owner, author, maxDegreeOfParallelism);
+            GitHubRepositoriesPullRequestsLog.StartIncremental(_logger, owner, author, maxDegreeOfParallelism, null);
 
         // Get all repositories for the owner/org
         List<MinimalRepository> minimalRepositories =
@@ -757,14 +766,14 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
         if (minimalRepositories.Count == 0)
         {
             if (log)
-                _logger.LogInformation("No repositories found for owner {owner}", owner);
+                GitHubRepositoriesPullRequestsLog.NoRepositories(_logger, owner, null);
             return;
         }
 
         List<Repository> repositories = ConvertToRepositories(minimalRepositories);
 
         if (log)
-            _logger.LogInformation("Found {count} repositories for owner {owner}", repositories.Count, owner);
+            GitHubRepositoriesPullRequestsLog.RepositoryCountIncremental(_logger, repositories.Count, owner, null);
 
         repositories.Shuffle();
 
@@ -790,8 +799,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
             try
             {
                 if (log)
-                    _logger.LogInformation("Processing repository {repoName} (queue pass {repoPass})...", repo.Name,
-                        repositoryPass);
+                    GitHubRepositoriesPullRequestsLog.Processing(_logger, repo.Name, repositoryPass, null);
 
                 List<PullRequest> pullRequests = await GetAll(repo.Owner.Login, repo.Name, username: author,
                     startAt: startAt, endAt: endAt, log: false, cancellationToken: cancellationToken).NoSync();
@@ -802,13 +810,12 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
                 if (pullRequests.Count == 0)
                 {
                     if (log)
-                        _logger.LogInformation("No open PRs found for {repoName}, continuing...", repo.Name);
+                        GitHubRepositoriesPullRequestsLog.NoOpenPullRequests(_logger, repo.Name, null);
                     return result;
                 }
 
                 if (log)
-                    _logger.LogInformation("Found {count} open PRs to consider for {repoName}", pullRequests.Count,
-                        repo.Name);
+                    GitHubRepositoriesPullRequestsLog.OpenPullRequests(_logger, pullRequests.Count, repo.Name, null);
 
                 var mergedForRepo = 0;
 
@@ -825,9 +832,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
                         {
                             int retryDelayMs = 1000 << retry;
                             if (log)
-                                _logger.LogInformation(
-                                    "Mergeability for PR #{number} in {repoName} is unknown; retry {retry}/3 in {delayMs}ms",
-                                    pr.Number, repo.Name, retry + 1, retryDelayMs);
+                                GitHubRepositoriesPullRequestsLog.RetryMergeability(_logger, pr.Number, repo.Name, retry + 1, retryDelayMs, null);
 
                             await Task.Delay(retryDelayMs, cancellationToken).NoSync();
                             GitHubOpenApiClient client = await _gitHubOpenApiClientUtil.Get(cancellationToken).NoSync();
@@ -877,8 +882,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
                         string mergeRepo = pr.Base!.Repo!.Name!;
 
                         if (log)
-                            _logger.LogInformation("Pull request ({name}) #{prNumber} merging now...", mergeRepo,
-                                pr.Number);
+                            GitHubRepositoriesPullRequestsLog.MergeAttempt(_logger, mergeRepo, pr.Number, null);
 
                         await Merge(mergeOwner, mergeRepo, pr, message, cancellationToken).NoSync();
 
@@ -886,8 +890,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
                         result.MergedPullRequest = (mergeOwner, mergeRepo, pr.Number!.Value);
 
                         if (log)
-                            _logger.LogInformation("Merged PR #{number} in {repoName} ({mergedForRepo}/{repoTotal})",
-                                pr.Number, mergeRepo, mergedForRepo, pullRequests.Count);
+                            GitHubRepositoriesPullRequestsLog.MergedIncremental(_logger, pr.Number, mergeRepo, mergedForRepo, pullRequests.Count, null);
 
                         // Delay: prefer random (min/max) if provided, else fixed delayMs
                         if (minDelayMs > 0 || maxDelayMs > 0)
@@ -923,7 +926,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
                 }
 
                 if (log && mergedForRepo > 0)
-                    _logger.LogInformation("Merged {merged} PRs for {repoName}", mergedForRepo, repo.Name);
+                    GitHubRepositoriesPullRequestsLog.RepositoryMerged(_logger, mergedForRepo, repo.Name, null);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -973,7 +976,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
             }
         }
 
-        if (log)
+        if (log && _logger.IsEnabled(LogLevel.Information))
             _logger.LogInformation(
                 "Incremental merge completed for owner {owner}. Total merged: {totalMerged}. Repository passes: {reposProcessed}. PRs considered: {prsConsidered}. " +
                 "Skipped not-mergeable: {skippedNotMergeable}. Skipped unknown-mergeability: {skippedUnknownMergeability}. Skipped failed-checks: {skippedFailedChecks}. Errors: {errors}",
@@ -1011,8 +1014,7 @@ public sealed class GitHubRepositoriesPullRequestsUtil : IGitHubRepositoriesPull
             if (failed)
             {
                 if (log)
-                    _logger.LogInformation("Repository has a PR #{PrNumber} ({PrTitle}) with a failed build",
-                        pr.Number, pr.Title);
+                    GitHubRepositoriesPullRequestsLog.FailedBuild(_logger, pr.Number, pr.Title, null);
 
                 return true;
             }
