@@ -47,7 +47,7 @@
 
     <ItemGroup>
         <PackageReference Include="Soenneker.Extensions.List" Version="11.0.1030" />
-        <PackageReference Include="Soenneker.GitHub.Repositories.Runs" Version="11.0.1325" />
+        <PackageReference Include="Soenneker.GitHub.Repositories.Runs" Version="11.0.1326" />
         <PackageReference Include="Soenneker.Utils.Delay" Version="11.0.126" />
     </ItemGroup>
 </Project>
